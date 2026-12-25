@@ -5,6 +5,7 @@
 import { z } from "zod";
 
 import { ZONE_STATUSES } from "../cloudflare/types.js";
+import { PAGINATION_LIMITS } from "./types.js";
 
 /**
  * DNS record types the tools accept — the full enum the current API exposes
@@ -264,6 +265,46 @@ export const BackupDNSRecordsSchema = z.object({
     ),
 });
 
+const BackupRecordSchema = z.object({
+  type: z.enum(DNS_RECORD_TYPES),
+  name: z.string().describe("Full record name, e.g. 'www.example.com'"),
+  content: z.string().nullish(),
+  ttl: ttlSchema.optional().default(1),
+  proxied: z.boolean().optional().default(false),
+  priority: z.number().int().min(0).max(65535).nullish(),
+  comment: z.string().nullish(),
+  tags: z.array(z.string()).nullish(),
+  data: recordDataSchema.nullish(),
+  settings: z
+    .object({
+      ipv4_only: z.boolean().optional(),
+      ipv6_only: z.boolean().optional(),
+      flatten_cname: z.boolean().optional(),
+    })
+    .nullish(),
+});
+
+export const RestoreDNSRecordsSchema = z
+  .object({
+    zone_id: zoneIdField.optional(),
+    domain_name: domainNameField.optional(),
+    records: z
+      .array(BackupRecordSchema)
+      .min(1)
+      .max(PAGINATION_LIMITS.MAX_RECORDS_PER_ZONE)
+      .describe(
+        "The records to restore: the 'records' array of one zone in a backup_dns_records file"
+      ),
+    dry_run: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe(
+        "true (default) only reports what would be created. Set to false to create the missing records."
+      ),
+  })
+  .refine((data) => data.zone_id || data.domain_name, ZONE_REF_REQUIRED);
+
 export type AddZoneInput = z.output<typeof AddZoneSchema>;
 export type ListZonesInput = z.output<typeof ListZonesSchema>;
 export type GetZoneInput = z.output<typeof GetZoneSchema>;
@@ -274,3 +315,4 @@ export type UpdateDNSRecordToolInput = z.output<typeof UpdateDNSRecordSchema>;
 export type DeleteDNSRecordInput = z.output<typeof DeleteDNSRecordSchema>;
 export type FindDNSRecordsInput = z.output<typeof FindDNSRecordsSchema>;
 export type BackupDNSRecordsInput = z.output<typeof BackupDNSRecordsSchema>;
+export type RestoreDNSRecordsInput = z.output<typeof RestoreDNSRecordsSchema>;

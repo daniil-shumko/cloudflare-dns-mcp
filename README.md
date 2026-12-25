@@ -33,7 +33,7 @@ The Model Context Protocol (MCP) is an open standard that allows AI assistants l
 
 - **List and search domains** - View all zones on your Cloudflare account
 - **Full DNS management** - Create, read, update, and delete DNS records
-- **Backup & export** - Export DNS records to JSON for backup or migration
+- **Backup & restore** - Export DNS records to JSON, and recreate the missing ones from that file
 - **Wide record-type support** - Common types (A, AAAA, CNAME, TXT, MX, NS, SRV) via `content`, plus structured types (CAA, HTTPS, SVCB, TLSA, SSHFP, URI, …) via the `data` field
 - **Flexible identification** - Use either zone IDs or domain names
 - **Cloudflare proxy support** - Toggle orange cloud (proxy) status on records
@@ -120,7 +120,7 @@ Restart Claude after updating.
 
 ## Available Tools
 
-This MCP server provides 10 tools for DNS management:
+This MCP server provides 11 tools for DNS management:
 
 | Tool | Description |
 |------|-------------|
@@ -134,6 +134,7 @@ This MCP server provides 10 tools for DNS management:
 | `update_dns_record` | Modify an existing record |
 | `delete_dns_record` | Remove a DNS record |
 | `backup_dns_records` | Export records to JSON |
+| `restore_dns_records` | Recreate missing records from a backup |
 
 Every tool returns its result as JSON text. The read tools (`list_zones`, `get_zone_details`, `list_dns_records`, `get_dns_record`, `find_dns_records`) also declare an [output schema](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#output-schema) and return the same data as `structuredContent`, so clients can consume it without parsing text.
 
@@ -351,9 +352,7 @@ Backup DNS records to JSON format. Can backup a single domain or all domains on 
 
 If neither parameter is provided, **all domains** will be backed up.
 
-Each backed-up record includes its `type`, `name`, `content`, `ttl`, `proxied`, and (when set) `priority` and `comment`. Record types the tools can't recreate (such as a system-managed SOA) are skipped.
-
-> **Limitation:** backups do not include the structured `data` field or `tags`. Records whose content is set through `data` (CAA, SRV, HTTPS, SVCB, TLSA, …) therefore can't be recreated from a backup as-is, and restored records lose their tags. Simple records (A, AAAA, CNAME, TXT, MX, NS, …) restore fully.
+Each backed-up record includes its `type`, `name`, `content`, `ttl`, `proxied`, and (when set) `priority`, `comment`, `tags`, the structured `data` of types like CAA, SRV and HTTPS, and `settings` such as `flatten_cname`. Record types the tools can't recreate (such as a system-managed SOA) are skipped. A backup that hits a size limit (10,000 records per zone, 500 zones) is marked `truncated` and says so.
 
 **Example prompts:**
 - "Backup all DNS records for example.com"
@@ -363,7 +362,7 @@ Each backed-up record includes its `type`, `name`, `content`, `ttl`, `proxied`, 
 **Backup JSON format:**
 ```json
 {
-  "version": "1.0",
+  "version": "1.1",
   "created_at": "2024-01-15T10:30:00.000Z",
   "backup_type": "single_zone",
   "zones": [
@@ -402,16 +401,30 @@ Each backed-up record includes its `type`, `name`, `content`, `ttl`, `proxied`, 
 }
 ```
 
-### Restoring from Backup
+### `restore_dns_records`
 
-The backup format is designed to work with the `create_dns_record` tool. To restore:
+Restore one domain's records from a backup. It only creates records that are missing: existing records are skipped, and nothing is changed or deleted. Running it twice is safe.
 
-1. Load the backup JSON file
-2. For each record in each zone, use `create_dns_record` with the record data
-3. The `zone_name` field identifies which domain to restore to
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `zone_id` | string | No* | The zone ID |
+| `domain_name` | string | No* | The domain name |
+| `records` | array | Yes | The `records` array of one zone in the backup file |
+| `dry_run` | boolean | No | `true` (default) reports what would be created; `false` creates it |
 
-Example restore prompt:
-> "Read the backup file dns-backup.json and recreate all the DNS records for example.com"
+*Either `zone_id` or `domain_name` is required.
+
+Besides what was (or would be) created, the result lists:
+
+- `also_live`: records on the same names that are not in the backup, such as a changed IP address the restore is meant to undo. They stay live until you delete them.
+- `not_restorable`: structured records (CAA, SRV, HTTPS, …) from backups made with version 2.0.1 or older, which left out their `data`.
+
+Records are sent in batches of 200, the Free plan's limit. Each batch is applied completely or not at all.
+
+**Example prompts:**
+- "Read dns-backup.json and show me what restoring example.com would create"
+- "Restore example.com from dns-backup.json"
 
 ---
 
@@ -666,6 +679,7 @@ This MCP server uses [MCP Tool Annotations](https://modelcontextprotocol.io/spec
 | `find_dns_records` | ✅ | - | Safe to auto-approve |
 | `backup_dns_records` | ✅ | - | Safe to auto-approve |
 | `create_dns_record` | - | - | Can be auto-approved (additive only) |
+| `restore_dns_records` | - | - | Can be auto-approved (additive only) |
 | `update_dns_record` | - | ⚠️ | **Session-only approval** (can break DNS) |
 | `delete_dns_record` | - | ⚠️ | **Session-only approval** (irreversible) |
 | `add_zone` | - | ⚠️ | **Session-only approval** (account-level change) |

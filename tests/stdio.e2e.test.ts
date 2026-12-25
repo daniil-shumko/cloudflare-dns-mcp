@@ -65,7 +65,7 @@ describe.each([
     expect(c.getNegotiatedProtocolVersion()).toBe(version);
     expect(c.getServerVersion()?.version).toBe(pkg.version);
     const { tools } = await c.listTools();
-    expect(tools).toHaveLength(10);
+    expect(tools).toHaveLength(11);
   });
 
   it("returns input validation failures as tool errors", async () => {
