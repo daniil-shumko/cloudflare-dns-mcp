@@ -6,6 +6,7 @@ import { CloudflareClient } from "../cloudflare/client.js";
 import type {
   CreateDNSRecordInput,
   DNSRecord,
+  DNSRecordSettings,
   DNSRecordType,
   Zone,
   ZoneSummary,
@@ -24,6 +25,7 @@ import type {
   DeleteDNSRecordInput,
   FindDNSRecordsInput,
   BackupDNSRecordsInput,
+  RestoreDNSRecordsInput,
 } from "./schemas.js";
 import type { DNSRecordBackup, ZoneBackup, FullBackup } from "./types.js";
 import { PAGINATION_LIMITS } from "./types.js";
@@ -32,6 +34,14 @@ import { PAGINATION_LIMITS } from "./types.js";
 
 /** Runtime guard for backups: only record types create_dns_record can restore. */
 const RESTORABLE_RECORD_TYPES: ReadonlySet<string> = new Set(DNS_RECORD_TYPES);
+
+/** The settings that are switched on, or undefined when none are. */
+function enabledSettings(
+  settings: DNSRecordSettings | null | undefined
+): DNSRecordSettings | undefined {
+  const enabled = Object.entries(settings ?? {}).filter(([, on]) => on === true);
+  return enabled.length > 0 ? Object.fromEntries(enabled) : undefined;
+}
 
 function summarizeZone(
   zone: Pick<
@@ -468,6 +478,7 @@ export async function handleBackupDNSRecords(
   input: BackupDNSRecordsInput
 ): Promise<ToolResponse> {
   const zonesToBackup: Array<{ id: string; name: string }> = [];
+  let zonesTruncated = false;
 
   // Determine which zones to backup
   if (input.zone_id) {
@@ -496,16 +507,21 @@ export async function handleBackupDNSRecords(
       });
       for (const zone of zonesResponse.result) {
         if (zonesToBackup.length >= PAGINATION_LIMITS.MAX_ZONES_BACKUP) {
-          hasMore = false;
+          zonesTruncated = true;
           break;
         }
         zonesToBackup.push({ id: zone.id, name: zone.name });
       }
+      const morePages =
+        zonesResponse.result_info !== undefined &&
+        page < zonesResponse.result_info.total_pages;
       if (
-        zonesResponse.result_info &&
-        page < zonesResponse.result_info.total_pages &&
-        zonesToBackup.length < PAGINATION_LIMITS.MAX_ZONES_BACKUP
+        morePages &&
+        zonesToBackup.length >= PAGINATION_LIMITS.MAX_ZONES_BACKUP
       ) {
+        zonesTruncated = true;
+      }
+      if (morePages && !zonesTruncated) {
         page++;
       } else {
         hasMore = false;
@@ -521,12 +537,9 @@ export async function handleBackupDNSRecords(
     const records: DNSRecordBackup[] = [];
     let page = 1;
     let hasMore = true;
+    let truncated = false;
 
-    while (
-      hasMore &&
-      page <= PAGINATION_LIMITS.MAX_RECORD_PAGES &&
-      records.length < PAGINATION_LIMITS.MAX_RECORDS_PER_ZONE
-    ) {
+    while (hasMore) {
       const recordsResponse = await cloudflare.listDNSRecords(zone.id, {
         page,
         per_page: 100,
@@ -538,7 +551,10 @@ export async function handleBackupDNSRecords(
         // newer than this server) — the compile-time enum cannot filter what
         // the live API actually returns.
         if (!RESTORABLE_RECORD_TYPES.has(record.type)) continue;
-        if (records.length >= PAGINATION_LIMITS.MAX_RECORDS_PER_ZONE) break;
+        if (records.length >= PAGINATION_LIMITS.MAX_RECORDS_PER_ZONE) {
+          truncated = true;
+          break;
+        }
 
         const backupRecord: DNSRecordBackup = {
           type: record.type,
@@ -554,15 +570,31 @@ export async function handleBackupDNSRecords(
         if (record.comment) {
           backupRecord.comment = record.comment;
         }
+        if (record.data && Object.keys(record.data).length > 0) {
+          backupRecord.data = record.data as Record<string, unknown>;
+        }
+        if (record.tags?.length) {
+          backupRecord.tags = record.tags;
+        }
+        const settings = enabledSettings(record.settings);
+        if (settings) {
+          backupRecord.settings = settings;
+        }
 
         records.push(backupRecord);
       }
 
+      const morePages =
+        recordsResponse.result_info !== undefined &&
+        page < recordsResponse.result_info.total_pages;
       if (
-        recordsResponse.result_info &&
-        page < recordsResponse.result_info.total_pages &&
-        records.length < PAGINATION_LIMITS.MAX_RECORDS_PER_ZONE
+        morePages &&
+        (page >= PAGINATION_LIMITS.MAX_RECORD_PAGES ||
+          records.length >= PAGINATION_LIMITS.MAX_RECORDS_PER_ZONE)
       ) {
+        truncated = true;
+      }
+      if (morePages && !truncated) {
         page++;
       } else {
         hasMore = false;
@@ -574,24 +606,28 @@ export async function handleBackupDNSRecords(
       zone_name: zone.name,
       records,
       record_count: records.length,
+      ...(truncated && { truncated: true as const }),
     });
     totalRecords += records.length;
   }
 
   const backup: FullBackup = {
-    version: "1.0",
+    version: "1.1",
     created_at: new Date().toISOString(),
     backup_type:
       input.zone_id || input.domain_name ? "single_zone" : "all_zones",
     zones: zoneBackups,
     total_zones: zoneBackups.length,
     total_records: totalRecords,
+    ...(zonesTruncated && { zones_truncated: true as const }),
   };
 
+  const incomplete = zonesTruncated || zoneBackups.some((z) => z.truncated);
   const message =
-    backup.backup_type === "single_zone"
+    (backup.backup_type === "single_zone"
       ? `Backed up ${totalRecords} DNS record(s) from ${zoneBackups[0]?.zone_name}`
-      : `Backed up ${totalRecords} DNS record(s) from ${zoneBackups.length} zone(s)`;
+      : `Backed up ${totalRecords} DNS record(s) from ${zoneBackups.length} zone(s)`) +
+    (incomplete ? ". WARNING: the backup is incomplete (size limit reached)" : "");
 
   return {
     content: [
@@ -608,5 +644,199 @@ export async function handleBackupDNSRecords(
         ),
       },
     ],
+  };
+}
+
+type RestorableRecord = RestoreDNSRecordsInput["records"][number];
+
+/** DNS names compare case-insensitively and without the trailing dot. */
+function normalizeName(name: string): string {
+  return name.toLowerCase().replace(/\.$/, "");
+}
+
+/** JSON with sorted keys, so equal objects always give equal strings. */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.entries(v as Record<string, unknown>).sort(([a], [b]) =>
+            a < b ? -1 : 1
+          )
+        )
+      : v
+  );
+}
+
+/** Records with the same key are the same record as far as a restore goes. */
+function recordKey(record: {
+  type: string;
+  name: string;
+  content?: string | null;
+  priority?: number | null;
+  data?: object | null;
+}): string {
+  const value =
+    record.content ?? (record.data ? stableJson(record.data) : "");
+  return JSON.stringify([
+    record.type,
+    normalizeName(record.name),
+    HOSTNAME_CONTENT_TYPES.has(record.type) ? normalizeName(value) : value,
+    PRIORITY_TYPES.has(record.type) ? (record.priority ?? null) : null,
+  ]);
+}
+
+/** Types whose content is a host name, compared like record names. */
+const HOSTNAME_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  "CNAME",
+  "MX",
+  "NS",
+  "PTR",
+]);
+
+/** Types created from `content`; every other type needs `data`. */
+const CONTENT_TYPES: ReadonlySet<string> = new Set([
+  "A",
+  "AAAA",
+  "CNAME",
+  "MX",
+  "NS",
+  "OPENPGPKEY",
+  "PTR",
+  "TXT",
+]);
+
+function whyNotRestorable(record: RestorableRecord): string | undefined {
+  if (record.data && Object.keys(record.data).length > 0) return undefined;
+  if (!CONTENT_TYPES.has(record.type)) {
+    return "The backup has no structured data for this record (backups from version 2.0.1 and older leave it out). Recreate it with create_dns_record.";
+  }
+  return record.content ? undefined : "The backup has no content for this record.";
+}
+
+function toCreateInput(record: RestorableRecord): CreateDNSRecordInput {
+  // Structured records are written through `data`: their content is read-only.
+  const structured = record.data && Object.keys(record.data).length > 0;
+  const settings = enabledSettings(record.settings);
+  return {
+    type: record.type,
+    name: record.name,
+    ttl: record.ttl,
+    ...(structured
+      ? { data: record.data! }
+      : { content: record.content ?? undefined }),
+    ...(PROXIABLE_TYPES.has(record.type) && { proxied: record.proxied }),
+    ...(PRIORITY_TYPES.has(record.type) &&
+      typeof record.priority === "number" && { priority: record.priority }),
+    ...(record.comment && { comment: record.comment }),
+    ...(record.tags?.length && { tags: record.tags }),
+    ...(settings && { settings }),
+  };
+}
+
+export async function handleRestoreDNSRecords(
+  cloudflare: CloudflareClient,
+  input: RestoreDNSRecordsInput
+): Promise<ToolResponse> {
+  const zoneId =
+    input.zone_id ?? (await cloudflare.resolveZoneId(input.domain_name!));
+  const zoneName = normalizeName((await cloudflare.getZone(zoneId)).result.name);
+
+  // Cloudflare appends the zone name to names outside the zone, so restoring
+  // another domain's backup would silently create a.com.b.com records.
+  const foreign = input.records.filter((record) => {
+    const name = normalizeName(record.name);
+    return name !== zoneName && !name.endsWith(`.${zoneName}`);
+  });
+  if (foreign.length > 0) {
+    return validationErrorResponse(
+      `${foreign.length} record(s) do not belong to ${zoneName} (e.g. ${foreign[0].name}). Restore each zone of a backup into its own domain, with full record names.`
+    );
+  }
+
+  const existing: DNSRecord[] = [];
+  for (let page = 1; ; page++) {
+    const response = await cloudflare.listDNSRecords(zoneId, {
+      page,
+      per_page: 100,
+    });
+    existing.push(...response.result);
+    if (page >= (response.result_info?.total_pages ?? 1)) break;
+  }
+
+  const seen = new Set(existing.map(recordKey));
+  const missing: RestorableRecord[] = [];
+  const notRestorable: Array<{ type: string; name: string; reason: string }> = [];
+  let alreadyPresent = 0;
+  for (const record of input.records) {
+    const key = recordKey(record);
+    if (seen.has(key)) {
+      alreadyPresent++;
+      continue;
+    }
+    seen.add(key);
+    const reason = whyNotRestorable(record);
+    if (reason) {
+      notRestorable.push({ type: record.type, name: record.name, reason });
+    } else {
+      missing.push(record);
+    }
+  }
+
+  // Records at a restored name and type that the backup does not have: usually
+  // the changed value the restore is meant to undo, which stays live next to
+  // the restored one until someone deletes it.
+  const nameAndType = (r: { type: string; name: string }) =>
+    `${r.type} ${normalizeName(r.name)}`;
+  const restoredNames = new Set(missing.map(nameAndType));
+  const backupKeys = new Set(input.records.map(recordKey));
+  const alsoLive = existing
+    .filter(
+      (record) =>
+        restoredNames.has(nameAndType(record)) &&
+        !backupKeys.has(recordKey(record))
+    )
+    .map(summarizeDNSRecord);
+
+  const records = missing.map(toCreateInput);
+  let created = 0;
+  if (!input.dry_run) {
+    for (let i = 0; i < records.length; i += PAGINATION_LIMITS.MAX_BATCH_RECORDS) {
+      const posts = records.slice(i, i + PAGINATION_LIMITS.MAX_BATCH_RECORDS);
+      try {
+        await cloudflare.batchDNSRecords(zoneId, { posts });
+      } catch (error) {
+        // Each batch is all-or-nothing; earlier ones are already live.
+        if (error instanceof Error && created > 0) {
+          error.message += ` (${created} of ${records.length} records were already created; running the restore again continues from there)`;
+        }
+        throw error;
+      }
+      created += posts.length;
+    }
+  }
+
+  const result = formatSuccess(
+    {
+      zone_id: zoneId,
+      zone_name: zoneName,
+      dry_run: input.dry_run,
+      [input.dry_run ? "to_create" : "created"]: records,
+      already_present: alreadyPresent,
+      ...(notRestorable.length > 0 && { not_restorable: notRestorable }),
+      ...(alsoLive.length > 0 && { also_live: alsoLive }),
+    },
+    (input.dry_run
+      ? `Dry run: ${records.length} record(s) would be created in ${zoneName}, ${alreadyPresent} already exist. Call again with dry_run=false to apply.`
+      : `Restored ${created} record(s) to ${zoneName}, ${alreadyPresent} already existed.`) +
+      (notRestorable.length > 0
+        ? ` ${notRestorable.length} record(s) cannot be restored from this backup (see not_restorable).`
+        : "") +
+      (alsoLive.length > 0
+        ? ` ${alsoLive.length} other record(s) on the same names are not in the backup and stay live (see also_live); delete them if the backup should win.`
+        : "")
+  );
+
+  return {
+    content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
   };
 }

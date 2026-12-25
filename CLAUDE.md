@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a Model Context Protocol (MCP) server for managing Cloudflare DNS records. It exposes 10 tools for domain management via Claude Desktop and Claude Code.
+This is a Model Context Protocol (MCP) server for managing Cloudflare DNS records. It exposes 11 tools for domain management via Claude Desktop and Claude Code.
 
 ## Commands
 
@@ -59,6 +59,10 @@ src/
 **Tests:** `tests/server.test.ts` drives `createServer` through a real SDK client over an in-memory transport (fetch stubbed); `tests/stdio.e2e.test.ts` builds and spawns the actual binary and connects in both protocol eras.
 
 **Server version:** `tsup.config.ts` injects `package.json`'s version as the `__SERVER_VERSION__` global so the version reported to MCP clients can never drift from the published package.
+
+**Backup and restore:** `restore_dns_records` takes the `records` array that `backup_dns_records` writes. It is additive only and a dry run by default; keep it that way, since its annotations tell clients it can be auto-approved. A new field in the backup needs the same field in `BackupRecordSchema` and `toCreateInput`.
+
+**Toolchain:** TypeScript stays on 6: tsup's declaration build still crashes on TypeScript 7.1 (checked Dec 2026).
 
 **Zone Resolution:** Tools accepting `zone_id` or `domain_name` use `CloudflareClient.resolveZoneId()` which auto-detects 32-char hex IDs vs domain names.
 

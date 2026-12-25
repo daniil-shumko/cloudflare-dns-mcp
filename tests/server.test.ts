@@ -54,7 +54,7 @@ afterEach(async () => {
 });
 
 describe("tools/list", () => {
-  it("advertises all 10 tools with titles, annotations and JSON Schemas", async () => {
+  it("advertises all 11 tools with titles, annotations and JSON Schemas", async () => {
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual([
       "add_zone",
@@ -67,6 +67,7 @@ describe("tools/list", () => {
       "delete_dns_record",
       "find_dns_records",
       "backup_dns_records",
+      "restore_dns_records",
     ]);
     for (const tool of tools) {
       expect(tool.title).toBeTruthy();

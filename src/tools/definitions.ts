@@ -198,4 +198,18 @@ export const TOOLS: ToolDefinition[] = [
     },
     handler: handlers.handleBackupDNSRecords,
   }),
+  defineTool({
+    name: "restore_dns_records",
+    title: "Restore DNS Records",
+    description:
+      "Restore one domain's DNS records from a backup_dns_records file. Creates only the records that are missing: records that already exist are skipped, and nothing is ever changed or deleted. By default it is a dry run that reports what would be created; call it again with dry_run=false to apply.",
+    inputSchema: schemas.RestoreDNSRecordsSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    handler: handlers.handleRestoreDNSRecords,
+  }),
 ];

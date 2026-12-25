@@ -232,6 +232,7 @@ export interface CreateDNSRecordInput {
   tags?: string[];
   // Structured data for record types like CAA/SRV/HTTPS/SVCB
   data?: SRVData | CAAData | Record<string, unknown>;
+  settings?: DNSRecordSettings;
 }
 
 export interface UpdateDNSRecordInput {

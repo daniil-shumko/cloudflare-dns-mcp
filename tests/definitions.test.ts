@@ -17,8 +17,8 @@ function inputJsonSchema(name: string) {
 }
 
 describe("TOOLS definitions", () => {
-  it("exports 10 tools", () => {
-    expect(TOOLS).toHaveLength(10);
+  it("exports 11 tools", () => {
+    expect(TOOLS).toHaveLength(11);
   });
 
   it("all tools have required properties", () => {
@@ -59,6 +59,7 @@ describe("TOOLS definitions", () => {
       "delete_dns_record",
       "find_dns_records",
       "backup_dns_records",
+      "restore_dns_records",
     ];
 
     const actualNames = TOOLS.map((t) => t.name);
@@ -94,10 +95,14 @@ describe("TOOLS definitions", () => {
       }
     });
 
-    it("create_dns_record is not marked destructive", () => {
-      const tool = TOOLS.find((t) => t.name === "create_dns_record");
-      expect(tool?.annotations.destructiveHint).toBe(false);
-    });
+    it.each(["create_dns_record", "restore_dns_records"])(
+      "%s only adds records, so it is not marked destructive",
+      (name) => {
+        const tool = TOOLS.find((t) => t.name === name);
+        expect(tool?.annotations.readOnlyHint).toBe(false);
+        expect(tool?.annotations.destructiveHint).toBe(false);
+      }
+    );
   });
 
   describe("input schemas", () => {
